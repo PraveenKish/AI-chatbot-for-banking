@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import type { ToolAuditEvent } from '../src/types/banking.ts';
+import type { ToolAuditEvent } from '../src/types/banking';
 import {
   calculateLoanSchedule,
   createSupportTicket,
@@ -8,7 +8,7 @@ import {
   submitTransactionDispute,
   toggleCardLock,
   transferFunds,
-} from './bankingStore.ts';
+} from './bankingStore';
 
 let sharedAi: GoogleGenAI | null = null;
 

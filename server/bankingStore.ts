@@ -4,7 +4,7 @@ import type {
   SupportTicket,
   TicketPriority,
   ToolAuditEvent,
-} from '../src/types/banking.ts';
+} from '../src/types/banking';
 
 const sessions = new Map<string, BankingState>();
 

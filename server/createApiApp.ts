@@ -9,8 +9,8 @@ import {
   switchAccountProfile,
   toggleCardLock,
   transferFunds,
-} from './bankingStore.ts';
-import { runBankingChatTurn } from './geminiBanking.ts';
+} from './bankingStore';
+import { runBankingChatTurn } from './geminiBanking';
 
 function resolveSessionId(req: express.Request): string {
   const fromHeader = req.headers['x-session-id'];
