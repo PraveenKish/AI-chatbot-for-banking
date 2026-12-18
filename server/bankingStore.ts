@@ -227,6 +227,14 @@ export function resetBankingState(sessionId: string): BankingState {
   return fresh;
 }
 
+export function hydrateBankingState(sessionId: string, clientState?: BankingState): BankingState {
+  const cleanId = sessionId?.trim() || 'default-session';
+  if (!sessions.has(cleanId) && clientState && Array.isArray(clientState.accounts)) {
+    sessions.set(cleanId, { ...clientState, sessionId: cleanId });
+  }
+  return getBankingState(cleanId);
+}
+
 export const ACCOUNT_PRESETS: Record<
   string,
   {

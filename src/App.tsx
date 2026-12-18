@@ -13,6 +13,7 @@ import type {
   ChatMessage,
   TicketPriority,
 } from './types/banking.ts';
+import { createDefaultBankingState } from './utils/defaultBankingState.ts';
 import { formatTimeNow, getOrCreateSessionId } from './utils/formatters.ts';
 
 const WELCOME_MESSAGE: ChatMessage = {
@@ -29,12 +30,37 @@ const WELCOME_MESSAGE: ChatMessage = {
 };
 
 const CHAT_STORAGE_KEY = 'rosan_bank_in_chat_history_v1';
+const STATE_STORAGE_KEY = 'rosan_bank_state_v1';
 const THEME_STORAGE_KEY = 'rosan_bank_theme';
+
+async function parseJsonSafe(res: Response): Promise<any | null> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const [sessionId] = useState<string>(() => getOrCreateSessionId());
-  const [bankingState, setBankingState] = useState<BankingState | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [bankingState, setBankingState] = useState<BankingState>(() => {
+    try {
+      const saved = localStorage.getItem(STATE_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed && Array.isArray(parsed.accounts) && parsed.customer) {
+          return { ...parsed, sessionId };
+        }
+      }
+    } catch {
+      // ignore invalid storage
+    }
+    return createDefaultBankingState(sessionId);
+  });
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('assistant');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -83,6 +109,15 @@ export default function App() {
     }
   }, [darkMode]);
 
+  // Persist banking state locally so serverless/static deployments never lose state
+  useEffect(() => {
+    try {
+      localStorage.setItem(STATE_STORAGE_KEY, JSON.stringify(bankingState));
+    } catch {
+      // ignore quota
+    }
+  }, [bankingState]);
+
   // Persist messages locally (excluding heavy base64 preview images)
   useEffect(() => {
     try {
@@ -98,23 +133,24 @@ export default function App() {
     }
   }, [messages]);
 
-  const fetchState = useCallback(async () => {
+  // Sync gently with backend if available; never block the UI if static/offline
+  const syncWithServer = useCallback(async () => {
     try {
-      setLoadError(null);
+      const hasLocalSaved = Boolean(localStorage.getItem(STATE_STORAGE_KEY));
       const res = await fetch(`/api/banking/state?sessionId=${encodeURIComponent(sessionId)}`);
-      if (!res.ok) {
-        throw new Error('Failed to load Rosan Bank account records.');
+      if (!res.ok) return;
+      const data = await parseJsonSafe(res);
+      if (data && Array.isArray(data.accounts) && !hasLocalSaved) {
+        setBankingState(data);
       }
-      const data: BankingState = await res.json();
-      setBankingState(data);
-    } catch (err: any) {
-      setLoadError(err?.message || 'Unable to connect to Rosan Bank services.');
+    } catch {
+      // Offline / static host: local state remains active
     }
   }, [sessionId]);
 
   useEffect(() => {
-    fetchState();
-  }, [fetchState]);
+    syncWithServer();
+  }, [syncWithServer]);
 
   const handleSendMessage = async (text: string, attachment?: ChatAttachment) => {
     if (isSending) return;
@@ -152,6 +188,7 @@ export default function App() {
           sessionId,
           message: cleanText,
           previousInteractionId,
+          clientState: bankingState,
           history: nextMessages
             .filter((m) => !m.isError)
             .slice(-8)
@@ -166,7 +203,12 @@ export default function App() {
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonSafe(response);
+      if (!data) {
+        throw new Error(
+          'AI chat backend is unavailable on this host. Make sure the API server and GEMINI_API_KEY are configured.'
+        );
+      }
       if (!response.ok) {
         throw new Error(data?.error || 'Unable to complete your request.');
       }
@@ -213,10 +255,11 @@ export default function App() {
           cardLast4,
           action,
           reason: action === 'freeze' ? 'Customer instant security lock' : 'Customer reactivated card',
+          clientState: bankingState,
         }),
       });
-      const data = await res.json();
-      if (res.ok && data.state) {
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.state) {
         setBankingState(data.state);
         setMessages((prev) => [
           ...prev,
@@ -228,10 +271,22 @@ export default function App() {
             toolEvents: data.audit ? [data.audit] : undefined,
           },
         ]);
+        return;
       }
+    } catch {
+      // fall through to local update
     } finally {
       setCardUpdatingId(null);
     }
+
+    // Resilient client-side update if API route unavailable
+    const nextStatus = action === 'freeze' ? 'frozen' : 'active';
+    setBankingState((prev) => ({
+      ...prev,
+      cards: prev.cards.map((c) =>
+        c.last4 === cardLast4 ? { ...c, status: nextStatus } : c
+      ),
+    }));
   };
 
   const handleTransfer = async (params: {
@@ -240,38 +295,125 @@ export default function App() {
     amount: number;
     memo: string;
   }) => {
-    const res = await fetch('/api/banking/transfer', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
-      body: JSON.stringify({ sessionId, ...params }),
-    });
-    const data = await res.json();
-    if (data.state) {
-      setBankingState(data.state);
+    try {
+      const res = await fetch('/api/banking/transfer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
+        body: JSON.stringify({ sessionId, clientState: bankingState, ...params }),
+      });
+      const data = await parseJsonSafe(res);
+      if (data) {
+        if (data.state) setBankingState(data.state);
+        if (res.ok) return { ok: true, message: data.message };
+        return { ok: false, message: data.error || 'Transfer failed.' };
+      }
+    } catch {
+      // fallback below
     }
-    if (res.ok) {
-      return { ok: true, message: data.message };
+
+    const src = bankingState.accounts.find((a) => a.type === params.fromAccount);
+    const dst = bankingState.accounts.find((a) => a.type === params.toAccount);
+    if (!src || !dst || params.fromAccount === params.toAccount) {
+      return { ok: false, message: 'Choose two different accounts.' };
     }
-    return { ok: false, message: data.error || 'Transfer failed.' };
+    if (params.amount <= 0 || src.availableBalance < params.amount) {
+      return { ok: false, message: 'Insufficient balance for this transfer.' };
+    }
+
+    const refCode = `IMPS-${Math.floor(100000 + Math.random() * 900000)}`;
+    const today = new Date().toISOString().slice(0, 10);
+    setBankingState((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => {
+        if (a.id === src.id) {
+          return {
+            ...a,
+            balance: Number((a.balance - params.amount).toFixed(2)),
+            availableBalance: Number((a.availableBalance - params.amount).toFixed(2)),
+          };
+        }
+        if (a.id === dst.id) {
+          return {
+            ...a,
+            balance: Number((a.balance + params.amount).toFixed(2)),
+            availableBalance: Number((a.availableBalance + params.amount).toFixed(2)),
+          };
+        }
+        return a;
+      }),
+      transactions: [
+        {
+          id: `tx_${Date.now()}_in`,
+          accountId: dst.id,
+          date: today,
+          merchant: `Transfer from ${src.name}`,
+          category: 'Transfer',
+          amount: params.amount,
+          status: 'settled',
+          location: 'Rosan Instant IMPS',
+          referenceCode: refCode,
+        },
+        {
+          id: `tx_${Date.now()}_out`,
+          accountId: src.id,
+          date: today,
+          merchant: `Transfer to ${dst.name}`,
+          category: 'Transfer',
+          amount: -params.amount,
+          status: 'settled',
+          location: 'Rosan Instant IMPS',
+          referenceCode: refCode,
+        },
+        ...prev.transactions,
+      ],
+    }));
+
+    return { ok: true, message: `Money sent successfully. Reference: ${refCode}.` };
   };
 
   const handleDisputeTransaction = async (transactionId: string, merchant: string) => {
-    const res = await fetch('/api/banking/dispute', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
-      body: JSON.stringify({
-        sessionId,
-        transactionId,
-        reason: `Customer disputed charge at ${merchant} from transaction ledger`,
-      }),
-    });
-    const data = await res.json();
-    if (data.state) {
-      setBankingState(data.state);
+    try {
+      const res = await fetch('/api/banking/dispute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
+        body: JSON.stringify({
+          sessionId,
+          transactionId,
+          clientState: bankingState,
+          reason: `Customer reported problem with payment at ${merchant}`,
+        }),
+      });
+      const data = await parseJsonSafe(res);
+      if (data?.state) {
+        setBankingState(data.state);
+        if (res.ok) setActiveTab('disputes');
+        return;
+      }
+    } catch {
+      // fallback below
     }
-    if (res.ok) {
-      setActiveTab('disputes');
-    }
+
+    setBankingState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === transactionId ? { ...t, status: 'disputed' } : t
+      ),
+      tickets: [
+        {
+          id: `DSP-${Math.floor(1000 + Math.random() * 9000)}`,
+          createdAt: formatTimeNow(),
+          subject: `Problem reported: ${merchant}`,
+          category: 'Wrong Payment / Fraud',
+          priority: 'urgent',
+          status: 'in_review',
+          summary: `Reported payment at ${merchant} for review under RBI protection.`,
+          assignedUnit: 'Fraud Resolution Desk',
+          relatedTransactionId: transactionId,
+        },
+        ...prev.tickets,
+      ],
+    }));
+    setActiveTab('disputes');
   };
 
   const handleCreateTicket = async (params: {
@@ -280,23 +422,45 @@ export default function App() {
     priority: TicketPriority;
     summary: string;
   }) => {
-    const res = await fetch('/api/banking/tickets', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
-      body: JSON.stringify({ sessionId, ...params }),
-    });
-    const data = await res.json();
-    if (res.ok && data.state) {
-      setBankingState(data.state);
-      setActiveTab('disputes');
-      return true;
+    try {
+      const res = await fetch('/api/banking/tickets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
+        body: JSON.stringify({ sessionId, clientState: bankingState, ...params }),
+      });
+      const data = await parseJsonSafe(res);
+      if (res.ok && data?.state) {
+        setBankingState(data.state);
+        setActiveTab('disputes');
+        return true;
+      }
+    } catch {
+      // fallback below
     }
-    return false;
+
+    setBankingState((prev) => ({
+      ...prev,
+      tickets: [
+        {
+          id: `TCK-${Math.floor(1000 + Math.random() * 9000)}`,
+          createdAt: formatTimeNow(),
+          subject: params.subject,
+          category: params.category,
+          priority: params.priority,
+          status: 'open',
+          summary: params.summary,
+          assignedUnit: 'Support Team',
+        },
+        ...prev.tickets,
+      ],
+    }));
+    setActiveTab('disputes');
+    return true;
   };
 
   const handleNewConversation = (customName?: string) => {
     setPreviousInteractionId(undefined);
-    const firstName = (customName || bankingState?.customer.fullName || 'Ananya').split(' ')[0];
+    const firstName = (customName || bankingState.customer.fullName || 'Ananya').split(' ')[0];
     setMessages([
       {
         ...WELCOME_MESSAGE,
@@ -308,15 +472,37 @@ export default function App() {
   };
 
   const handleSelectPresetAccount = async (presetId: string) => {
-    const res = await fetch('/api/banking/account-profile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
-      body: JSON.stringify({ sessionId, presetId }),
-    });
-    if (res.ok) {
-      const updated: BankingState = await res.json();
-      setBankingState(updated);
-      handleNewConversation(updated.customer.fullName);
+    try {
+      const res = await fetch('/api/banking/account-profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
+        body: JSON.stringify({ sessionId, presetId, clientState: bankingState }),
+      });
+      const updated = await parseJsonSafe(res);
+      if (res.ok && updated?.customer) {
+        setBankingState(updated);
+        handleNewConversation(updated.customer.fullName);
+        return;
+      }
+    } catch {
+      // fallback below
+    }
+
+    const presets: Record<string, { fullName: string; upiId: string; homeBranch: string; s: number; f: number }> = {
+      ananya: { fullName: 'Ananya Sharma', upiId: 'ananya.sharma@rosan', homeBranch: 'Mumbai — Bandra Kurla Complex', s: 184650.5, f: 645000 },
+      rohan: { fullName: 'Rohan Kulkarni', upiId: 'rohan.k@rosan', homeBranch: 'Bengaluru — Indiranagar', s: 92400, f: 350000 },
+      priya: { fullName: 'Priya Nair', upiId: 'priya.nair@rosan', homeBranch: 'Chennai — Anna Nagar', s: 245800, f: 910000 },
+    };
+    const p = presets[presetId];
+    if (p) {
+      setBankingState((prev) => ({
+        ...prev,
+        customer: { ...prev.customer, fullName: p.fullName, upiId: p.upiId, homeBranch: p.homeBranch },
+        accounts: prev.accounts.map((a) =>
+          a.type === 'savings' ? { ...a, balance: p.s, availableBalance: p.s } : a.type === 'fd_sweep' ? { ...a, balance: p.f, availableBalance: p.f } : a
+        ),
+      }));
+      handleNewConversation(p.fullName);
     }
   };
 
@@ -327,72 +513,65 @@ export default function App() {
     savingsBalance: number;
     fdBalance: number;
   }) => {
-    const res = await fetch('/api/banking/account-profile', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
-      body: JSON.stringify({ sessionId, ...params }),
-    });
-    if (res.ok) {
-      const updated: BankingState = await res.json();
-      setBankingState(updated);
-      handleNewConversation(updated.customer.fullName);
+    try {
+      const res = await fetch('/api/banking/account-profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
+        body: JSON.stringify({ sessionId, clientState: bankingState, ...params }),
+      });
+      const updated = await parseJsonSafe(res);
+      if (res.ok && updated?.customer) {
+        setBankingState(updated);
+        handleNewConversation(updated.customer.fullName);
+        return;
+      }
+    } catch {
+      // fallback below
     }
+
+    setBankingState((prev) => ({
+      ...prev,
+      customer: {
+        ...prev.customer,
+        fullName: params.fullName,
+        upiId: params.upiId,
+        homeBranch: params.homeBranch,
+      },
+      accounts: prev.accounts.map((a) =>
+        a.type === 'savings'
+          ? { ...a, balance: params.savingsBalance, availableBalance: params.savingsBalance }
+          : a.type === 'fd_sweep'
+            ? { ...a, balance: params.fdBalance, availableBalance: params.fdBalance }
+            : a
+      ),
+    }));
+    handleNewConversation(params.fullName);
   };
 
   const handleResetSession = async () => {
     try {
+      localStorage.removeItem(STATE_STORAGE_KEY);
+      localStorage.removeItem(CHAT_STORAGE_KEY);
       const res = await fetch('/api/banking/reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-session-id': sessionId },
         body: JSON.stringify({ sessionId }),
       });
-      if (res.ok) {
-        const freshState: BankingState = await res.json();
+      const freshState = await parseJsonSafe(res);
+      if (res.ok && freshState?.accounts) {
         setBankingState(freshState);
+        handleNewConversation(freshState.customer.fullName);
+        setMobileMenuOpen(false);
+        return;
       }
     } catch {
       // ignore
     }
-    handleNewConversation();
+    const fresh = createDefaultBankingState(sessionId);
+    setBankingState(fresh);
+    handleNewConversation(fresh.customer.fullName);
     setMobileMenuOpen(false);
   };
-
-  if (loadError) {
-    return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
-        <div className="max-w-md w-full p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-4">
-          <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-            Connection Interrupted
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400">{loadError}</p>
-          <button
-            type="button"
-            onClick={fetchState}
-            className="px-4 py-2 text-xs font-semibold text-white bg-emerald-800 hover:bg-emerald-900 rounded-lg"
-          >
-            Retry Connection
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  if (!bankingState) {
-    return (
-      <div className="h-screen bg-white dark:bg-slate-950 flex flex-col">
-        <div className="h-14 border-b border-slate-200 dark:border-slate-800 px-6 flex items-center justify-between">
-          <div className="h-5 w-28 rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
-          <div className="h-8 w-28 rounded-lg bg-slate-200 dark:bg-slate-800 animate-pulse" />
-        </div>
-        <div className="flex-1 flex items-center justify-center">
-          <div className="space-y-3 text-center">
-            <div className="h-4 w-48 mx-auto rounded bg-slate-200 dark:bg-slate-800 animate-pulse" />
-            <div className="h-3 w-32 mx-auto rounded bg-slate-100 dark:bg-slate-900 animate-pulse" />
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="h-screen flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
