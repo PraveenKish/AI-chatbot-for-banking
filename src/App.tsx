@@ -177,6 +177,9 @@ export default function App() {
     setMessages(nextMessages);
     setIsSending(true);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
@@ -184,6 +187,7 @@ export default function App() {
           'Content-Type': 'application/json',
           'x-session-id': sessionId,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           sessionId,
           message: cleanText,
@@ -206,7 +210,7 @@ export default function App() {
       const data = await parseJsonSafe(response);
       if (!data) {
         throw new Error(
-          'AI chat backend is unavailable on this host. Make sure the API server and GEMINI_API_KEY are configured.'
+          'AI chat service is unavailable right now. Please try again in a moment.'
         );
       }
       if (!response.ok) {
@@ -231,15 +235,19 @@ export default function App() {
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: any) {
+      const isAbort = err?.name === 'AbortError';
       const errorMsg: ChatMessage = {
         id: `msg_err_${Date.now()}`,
         role: 'assistant',
-        text: err?.message || 'An unexpected error occurred while contacting Rosan Bank Support.',
+        text: isAbort
+          ? 'The request took too long to answer. Please try sending your question again.'
+          : err?.message || 'An unexpected error occurred while contacting Rosan Bank Support.',
         timestamp: formatTimeNow(),
         isError: true,
       };
       setMessages((prev) => [...prev, errorMsg]);
     } finally {
+      window.clearTimeout(timeoutId);
       setIsSending(false);
     }
   };
@@ -574,7 +582,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-screen flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
+    <div className="h-screen w-full flex flex-col bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 overflow-hidden">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -583,9 +591,9 @@ export default function App() {
         onToggleMobileMenu={() => setMobileMenuOpen((v) => !v)}
       />
 
-      <div className="flex-1 flex min-h-0 relative">
+      <div className="flex-1 flex min-h-0 min-w-0 w-full relative overflow-hidden">
         {/* Desktop Persistent Sidebar */}
-        <div className="hidden lg:flex h-full">
+        <div className="hidden lg:flex h-full shrink-0">
           <BankingSidebar
             state={bankingState}
             activeTab={activeTab}
@@ -628,7 +636,7 @@ export default function App() {
         )}
 
         {/* Active Workspace Viewport */}
-        <main className="flex-1 min-w-0 min-h-0">
+        <main className="flex-1 min-w-0 min-h-0 w-full overflow-hidden">
           {activeTab === 'assistant' && (
             <AssistantWorkspace
               state={bankingState}

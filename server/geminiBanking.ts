@@ -22,25 +22,64 @@ function getAiClient(): GoogleGenAI {
   if (!sharedAi) {
     sharedAi = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        timeout: 20000,
+        headers: { 'User-Agent': 'aistudio-build' },
+      },
     });
   }
   return sharedAi;
 }
 
-const sessionInteractionMap = new Map<string, Set<string>>();
+type SupportedBankingModel = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 
-function registerInteractionId(sessionId: string, interactionId: string | undefined) {
+let hydrogenCooldownUntil = 0;
+
+const sessionInteractionMap = new Map<string, { id: string; model: SupportedBankingModel }>();
+
+function registerInteraction(
+  sessionId: string,
+  interactionId: string | undefined,
+  model: SupportedBankingModel
+) {
   if (!interactionId) return;
-  if (!sessionInteractionMap.has(sessionId)) {
-    sessionInteractionMap.set(sessionId, new Set());
-  }
-  sessionInteractionMap.get(sessionId)!.add(interactionId);
+  sessionInteractionMap.set(sessionId, { id: interactionId, model });
 }
 
-function isVerifiedInteraction(sessionId: string, interactionId?: string): boolean {
-  if (!interactionId) return false;
-  return sessionInteractionMap.get(sessionId)?.has(interactionId) ?? false;
+function getVerifiedPreviousInteraction(
+  sessionId: string,
+  interactionId: string | undefined,
+  targetModel: SupportedBankingModel
+): string | undefined {
+  if (!interactionId) return undefined;
+  const stored = sessionInteractionMap.get(sessionId);
+  if (!stored) return undefined;
+  if (stored.id !== interactionId || stored.model !== targetModel) return undefined;
+  return stored.id;
+}
+
+function sanitizeNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const cleaned = String(value ?? '').replace(/[^0-9.-]/g, '');
+  const parsed = Number(cleaned);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function isQuotaOrTimeoutError(err: any): boolean {
+  const status = typeof err?.status === 'number' ? err.status : 0;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    status === 429 ||
+    status === 408 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes('rate limit') ||
+    msg.includes('too_many_requests') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('abort')
+  );
 }
 
 const bankingTools = [
@@ -68,7 +107,8 @@ const bankingTools = [
         },
         category: {
           type: 'string',
-          description: 'Transaction category such as Dining, Travel, Electronics, Groceries, Utilities, Telecom.',
+          description:
+            'Transaction category such as Dining, Travel, Electronics, Groceries, Utilities, Telecom.',
         },
         status: {
           type: 'string',
@@ -95,7 +135,8 @@ const bankingTools = [
       properties: {
         cardLast4: {
           type: 'string',
-          description: 'Last 4 digits of the card (e.g., 4829 for RuPay Debit or 7731 for Reserve Credit).',
+          description:
+            'Last 4 digits of the card (e.g., 4829 for Debit Card or 7731 for Credit Card).',
         },
         action: {
           type: 'string',
@@ -155,7 +196,8 @@ const bankingTools = [
         },
         reason: {
           type: 'string',
-          description: 'Clear reason for disputing the charge (e.g., Unauthorized international card-not-present transaction).',
+          description:
+            'Clear reason for disputing the charge (e.g., Unauthorized international card-not-present transaction).',
         },
       },
       required: ['reason'],
@@ -193,7 +235,7 @@ const bankingTools = [
     type: 'function' as const,
     name: 'create_support_ticket',
     description:
-      'Escalate a complex inquiry or Nodal Officer / human specialist request by creating a tracked support ticket.',
+      'Escalate a complex inquiry or human specialist request by creating a tracked support ticket.',
     parameters: {
       type: 'object',
       properties: {
@@ -203,7 +245,8 @@ const bankingTools = [
         },
         category: {
           type: 'string',
-          description: 'Support category such as Fraud & RBI Disputes, NEFT / RTGS & Limits, UPI Services, or Loans & EMI.',
+          description:
+            'Support category such as Wrong Payment / Fraud, Transfers & UPI, Loans & EMI, or General Support.',
         },
         priority: {
           type: 'string',
@@ -283,18 +326,14 @@ export interface ChatTurnPayload {
   };
 }
 
-export async function runBankingChatTurn(payload: ChatTurnPayload) {
-  const ai = getAiClient();
-  const { sessionId, message, attachment, history } = payload;
-  const toolEvents: ToolAuditEvent[] = [];
-
-  const validPrevId = isVerifiedInteraction(sessionId, payload.previousInteractionId)
-    ? payload.previousInteractionId
-    : undefined;
-
-  let initialInput: unknown;
+function buildInitialInput(
+  message: string,
+  validPrevId: string | undefined,
+  history?: Array<{ role: 'user' | 'assistant'; text: string }>,
+  attachment?: { name: string; mimeType: string; dataBase64: string }
+): unknown {
   if (attachment?.dataBase64) {
-    initialInput = [
+    return [
       {
         type: 'image',
         mime_type: attachment.mimeType || 'image/png',
@@ -305,27 +344,73 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
         text: message.trim() || 'Please inspect this uploaded banking receipt or statement.',
       },
     ];
-  } else if (!validPrevId && history && history.length > 0) {
+  }
+  if (!validPrevId && history && history.length > 0) {
     const recentTranscript = history
       .slice(-6)
       .map((m) => `${m.role === 'user' ? 'Customer' : 'Assistant'}: ${m.text}`)
       .join('\n');
-    initialInput = `Prior conversation context:\n${recentTranscript}\n\nCustomer: ${message}`;
-  } else {
-    initialInput = message;
+    return `Prior conversation context:\n${recentTranscript}\n\nCustomer: ${message}`;
+  }
+  return message;
+}
+
+async function createInteractionFast(
+  ai: GoogleGenAI,
+  model: SupportedBankingModel,
+  params: Record<string, any>
+) {
+  const generationConfig =
+    model === 'gemini-4-hydrogen' ? { thinking_level: 'low' as const } : undefined;
+
+  return ai.interactions.create(
+    {
+      ...params,
+      model,
+      ...(generationConfig ? { generation_config: generationConfig } : {}),
+    } as any,
+    { maxRetries: 0, timeout: 14000 } as any
+  );
+}
+
+async function executeWithModel(
+  ai: GoogleGenAI,
+  model: SupportedBankingModel,
+  payload: ChatTurnPayload,
+  systemInstruction: string
+) {
+  const { sessionId, message, attachment, history } = payload;
+  const toolEvents: ToolAuditEvent[] = [];
+
+  const validPrevId = getVerifiedPreviousInteraction(
+    sessionId,
+    payload.previousInteractionId,
+    model
+  );
+
+  let interaction;
+  try {
+    interaction = await createInteractionFast(ai, model, {
+      input: buildInitialInput(message, validPrevId, history, attachment),
+      ...(validPrevId ? { previous_interaction_id: validPrevId } : {}),
+      system_instruction: systemInstruction,
+      tools: bankingTools,
+    });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 0;
+    // If previous_interaction_id expired or is invalid (400/404), retry statelessly with history
+    if (validPrevId && (status === 400 || status === 404)) {
+      interaction = await createInteractionFast(ai, model, {
+        input: buildInitialInput(message, undefined, history, attachment),
+        system_instruction: systemInstruction,
+        tools: bankingTools,
+      });
+    } else {
+      throw err;
+    }
   }
 
-  const systemInstruction = buildSystemInstruction(sessionId);
-
-  let interaction = await ai.interactions.create({
-    model: 'gemini-4-hydrogen',
-    input: initialInput as any,
-    ...(validPrevId ? { previous_interaction_id: validPrevId } : {}),
-    system_instruction: systemInstruction,
-    tools: bankingTools,
-  });
-
-  registerInteractionId(sessionId, interaction.id);
+  registerInteraction(sessionId, interaction.id, model);
 
   for (let round = 0; round < 5; round++) {
     const functionCalls = (interaction.steps ?? []).filter(
@@ -345,6 +430,37 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
         switch (call.name) {
           case 'get_account_summary': {
             const state = getBankingState(sessionId);
+            const sav = state.accounts.find((a) => a.type === 'savings');
+            const fd = state.accounts.find((a) => a.type === 'fd_sweep');
+            toolEvents.push({
+              id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              toolName: 'get_account_summary',
+              title: 'Account Summary Checked',
+              status: 'completed',
+              summary: `Loaded live Rosan Bank balances for ${state.customer.fullName}.`,
+              details: [
+                {
+                  label: 'Savings',
+                  value: sav
+                    ? `₹${sav.balance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—',
+                },
+                {
+                  label: 'FD Savings',
+                  value: fd
+                    ? `₹${fd.balance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                    : '—',
+                },
+                { label: 'UPI ID', value: state.customer.upiId },
+              ],
+              timestamp:
+                new Date().toLocaleTimeString('en-IN', {
+                  timeZone: 'Asia/Kolkata',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  hour12: true,
+                }) + ' IST',
+            });
             output = {
               customer: state.customer,
               accounts: state.accounts,
@@ -358,7 +474,7 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
               category: args.category,
               status: args.status,
               accountType: args.accountType,
-              limit: args.limit,
+              limit: args.limit ? Math.max(1, Math.round(sanitizeNumber(args.limit, 10))) : undefined,
             });
             toolEvents.push(res.audit);
             output = {
@@ -369,9 +485,13 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
             break;
           }
           case 'toggle_card_lock': {
-            const action = args.action === 'unfreeze' ? 'unfreeze' : 'freeze';
+            const rawAction = String(args.action || '').toLowerCase();
+            const action =
+              rawAction.includes('unfreeze') || rawAction.includes('unlock')
+                ? 'unfreeze'
+                : 'freeze';
             const res = toggleCardLock(sessionId, {
-              cardLast4: args.cardLast4,
+              cardLast4: args.cardLast4 ? String(args.cardLast4).replace(/\D/g, '').slice(-4) : undefined,
               action,
               reason: args.reason,
             });
@@ -380,10 +500,14 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
             break;
           }
           case 'transfer_funds': {
+            const fromRaw = String(args.fromAccount || '').toLowerCase();
+            const toRaw = String(args.toAccount || '').toLowerCase();
+            const fromAccount = fromRaw.includes('fd') || fromRaw.includes('sweep') ? 'fd_sweep' : 'savings';
+            const toAccount = toRaw.includes('sav') ? 'savings' : 'fd_sweep';
             const res = transferFunds(sessionId, {
-              fromAccount: args.fromAccount === 'fd_sweep' ? 'fd_sweep' : 'savings',
-              toAccount: args.toAccount === 'savings' ? 'savings' : 'fd_sweep',
-              amount: Number(args.amount),
+              fromAccount,
+              toAccount,
+              amount: sanitizeNumber(args.amount, 0),
               memo: args.memo,
             });
             toolEvents.push(res.audit);
@@ -402,9 +526,9 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
           }
           case 'calculate_loan_schedule': {
             const res = calculateLoanSchedule({
-              principal: Number(args.principal),
-              annualRatePercent: Number(args.annualRatePercent),
-              termMonths: Number(args.termMonths),
+              principal: sanitizeNumber(args.principal, 500000),
+              annualRatePercent: sanitizeNumber(args.annualRatePercent, 10.5),
+              termMonths: sanitizeNumber(args.termMonths, 36),
               loanType: args.loanType,
             });
             toolEvents.push(res.audit);
@@ -417,10 +541,10 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
           }
           case 'create_support_ticket': {
             const res = createSupportTicket(sessionId, {
-              subject: args.subject || 'Customer Support Escalation',
-              category: args.category || 'Wealth Priority Desk',
+              subject: args.subject || 'Customer Support Request',
+              category: args.category || 'General Support',
               priority: args.priority,
-              summary: args.summary || 'Escalated from AI Banking Assistant.',
+              summary: args.summary || 'Requested from Rosan Bank Helper.',
             });
             toolEvents.push(res.audit);
             output = { ok: res.ok, ticket: res.ticket };
@@ -439,15 +563,14 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
       })
     );
 
-    interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
+    interaction = await createInteractionFast(ai, model, {
       previous_interaction_id: interaction.id,
-      input: resultSteps as any,
+      input: resultSteps,
       system_instruction: systemInstruction,
       tools: bankingTools,
     });
 
-    registerInteractionId(sessionId, interaction.id);
+    registerInteraction(sessionId, interaction.id, model);
   }
 
   const replyText =
@@ -461,4 +584,22 @@ export async function runBankingChatTurn(payload: ChatTurnPayload) {
     suggestedPrompts: buildSuggestedPrompts(toolEvents, replyText),
     state: getBankingState(sessionId),
   };
+}
+
+export async function runBankingChatTurn(payload: ChatTurnPayload) {
+  const ai = getAiClient();
+  const systemInstruction = buildSystemInstruction(payload.sessionId);
+
+  const primaryModel: SupportedBankingModel =
+    Date.now() < hydrogenCooldownUntil ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
+
+  try {
+    return await executeWithModel(ai, primaryModel, payload, systemInstruction);
+  } catch (err: any) {
+    if (primaryModel === 'gemini-4-hydrogen' && isQuotaOrTimeoutError(err)) {
+      hydrogenCooldownUntil = Date.now() + 15 * 60 * 1000;
+      return await executeWithModel(ai, 'gemini-3.5-flash-lite', payload, systemInstruction);
+    }
+    throw err;
+  }
 }

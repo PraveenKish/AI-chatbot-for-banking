@@ -127,8 +127,8 @@ export function AccountsWorkspace({
   };
 
   return (
-    <div className="h-full overflow-y-auto p-5 lg:p-8 bg-slate-50/40 dark:bg-slate-950">
-      <div className="max-w-5xl mx-auto space-y-8">
+    <div className="h-full w-full min-w-0 overflow-y-auto overflow-x-hidden p-4 sm:p-5 lg:p-8 bg-slate-50/40 dark:bg-slate-950">
+      <div className="max-w-5xl mx-auto space-y-8 min-w-0">
         <div>
           <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-slate-50">
             Your Money & Payments

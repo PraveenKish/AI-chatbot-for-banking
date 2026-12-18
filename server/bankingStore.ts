@@ -230,7 +230,7 @@ export function resetBankingState(sessionId: string): BankingState {
 export function hydrateBankingState(sessionId: string, clientState?: BankingState): BankingState {
   const cleanId = sessionId?.trim() || 'default-session';
   if (!sessions.has(cleanId) && clientState && Array.isArray(clientState.accounts)) {
-    sessions.set(cleanId, { ...clientState, sessionId: cleanId });
+    sessions.set(cleanId, JSON.parse(JSON.stringify({ ...clientState, sessionId: cleanId })));
   }
   return getBankingState(cleanId);
 }

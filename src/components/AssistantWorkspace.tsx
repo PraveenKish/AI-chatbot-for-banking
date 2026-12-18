@@ -85,10 +85,10 @@ export function AssistantWorkspace({
   };
 
   return (
-    <div className="h-full flex flex-col min-h-0 bg-white dark:bg-slate-950">
+    <div className="h-full w-full flex flex-col min-h-0 min-w-0 overflow-hidden bg-white dark:bg-slate-950">
       {/* Clean Helper Header */}
-      <div className="px-5 lg:px-8 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+      <div className="w-full px-4 sm:px-5 lg:px-8 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 min-w-0">
+        <div className="flex items-center gap-3 flex-1 min-w-0">
           {!avatarError ? (
             <img
               src={ADVISOR_AVATAR_URL}
@@ -102,7 +102,7 @@ export function AssistantWorkspace({
               RB
             </div>
           )}
-          <div className="min-w-0">
+          <div className="flex-1 min-w-0">
             <h1 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
               Rosan Bank Helper
             </h1>
@@ -123,7 +123,7 @@ export function AssistantWorkspace({
       </div>
 
       {/* Centered, Easy-to-Read Chat Area */}
-      <div className="flex-1 overflow-y-auto px-5 lg:px-8 py-6">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 sm:px-5 lg:px-8 py-6 min-w-0">
         <div className="max-w-3xl mx-auto space-y-6">
           {/* Simple Flagged Payment Notice */}
           {flaggedTx && (
@@ -170,7 +170,7 @@ export function AssistantWorkspace({
                 </div>
 
                 <div
-                  className={`max-w-2xl rounded-xl px-4 py-3 border ${
+                  className={`max-w-full sm:max-w-2xl rounded-xl px-4 py-3 border break-words ${
                     msg.isError
                       ? 'bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900 text-red-900 dark:text-red-200'
                       : isUser
@@ -335,7 +335,7 @@ export function AssistantWorkspace({
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               placeholder="Type your question in simple words (e.g., Show my balance, Lock my card)..."
-              className="flex-1 resize-none bg-transparent py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none max-h-32"
+              className="flex-1 min-w-0 resize-none bg-transparent py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none max-h-32"
             />
 
             <button
