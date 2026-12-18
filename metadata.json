@@ -1,0 +1,6 @@
+{
+  "name": "Aurum Bank Support",
+  "description": "AI-powered smart banking chatbot with real-time account tools, fraud protection, transaction disputes, and specialist escalation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
